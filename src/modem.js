@@ -66,12 +66,66 @@ export const PROFILES = {
     preamblePattern: [1, 1, 1, -1, -1, 1, -1],
     refFreqs: [1680, 1980],
   },
+  HARMONY: {
+    id: 'HARMONY',
+    name: 'HARMONY',
+    tagline: 'Musical Pentatonic Chime · Pleasant Office / Video Jingle',
+    freqRangeLabel: '1.08 – 4.20 kHz (Pentatonic)',
+    df: 60,                 // Every musical note quantized to exact multiple of 60 Hz!
+    sync0: 1080,            // 18 * 60 (~C#6)
+    // 16 lush Major-9th / Pentatonic notes quantized to exact 60 Hz orthogonal multiples (min gap >= 120 Hz!)
+    customLowFreqs: [
+      1200, 1320, 1440, 1560, 1740, 1980, 2100, 2340,
+      2520, 2640, 2880, 3120, 3360, 3540, 3780, 3960,
+    ],
+    lowBase: 1200,
+    highBase: 1200,
+    sync1: 4200,            // 70 * 60 (~C8)
+    dualTone: false,        // 1 musical note (1 nibble) per symbol -> gentle harp/marimba melody!
+    musicalEnvelope: true,  // warm marimba decay contour
+    symbolMs: 54,           // ~9.3 raw bytes/sec
+    winCycles: 2,           // 33.33ms orthogonal window
+    rampMs: 5,
+    preamblePattern: [1, 1, 1, -1, -1, 1, -1],
+    refFreqs: [1860, 3000], // exact quiet gaps between musical notes
+  },
 };
 
 export const PAYLOAD_TYPES = {
   TEXT: 0,
   FILE: 1,
+  PING: 2,
 };
+
+const MAX_WIRE_BODY = 10240; // Supports up to ~8 KB .env / WireGuard / SSH / SVG payloads!
+
+const ROOM_WORDS_A = [
+  'amber', 'arctic', 'cedar', 'cobalt', 'coral', 'crimson', 'delta', 'ember',
+  'frost', 'granite', 'harbor', 'indigo', 'ivory', 'jade', 'lunar', 'maple',
+  'neon', 'obsidian', 'olive', 'onyx', 'opal', 'prism', 'quartz', 'saffron',
+  'silver', 'solar', 'sonic', 'timber', 'velvet', 'vermilion', 'zephyr', 'zinc',
+];
+const ROOM_WORDS_B = [
+  'anchor', 'atlas', 'beacon', 'canyon', 'cipher', 'comet', 'compass', 'falcon',
+  'fjord', 'glacier', 'horizon', 'keel', 'lantern', 'lynx', 'matrix', 'meteor',
+  'nebula', 'orbit', 'osprey', 'peak', 'photon', 'pilot', 'pulse', 'quasar',
+  'radar', 'ridge', 'rover', 'signal', 'spark', 'summit', 'vector', 'vortex',
+];
+
+export function generateRoomCode() {
+  const c = typeof globalThis !== 'undefined' ? globalThis.crypto : null;
+  const rnd = new Uint32Array(3);
+  if (c && c.getRandomValues) {
+    c.getRandomValues(rnd);
+  } else {
+    for (let i = 0; i < 3; i++) rnd[i] = Math.floor(Math.random() * 0xffffffff);
+  }
+  const w1 = ROOM_WORDS_A[rnd[0] % ROOM_WORDS_A.length];
+  const w2 = ROOM_WORDS_B[rnd[1] % ROOM_WORDS_B.length];
+  const num = 10 + (rnd[2] % 90);
+  const w3 = ROOM_WORDS_A[(rnd[2] >> 8) % ROOM_WORDS_A.length];
+  return `${w1}-${w2}-${num}-${w3}`;
+}
 
 const RS_BLOCK_DATA_MAX = 24;
 const RS_BODY_PARITY = 8;   // repairs up to 4 completely destroyed bytes per block
@@ -524,8 +578,8 @@ export async function buildFrame({ type = PAYLOAD_TYPES.TEXT, payloadBytes, comp
   bodyWithCrc[body.length] = (crcVal >> 8) & 0xff;
   bodyWithCrc[body.length + 1] = crcVal & 0xff;
 
-  if (bodyWithCrc.length > 4096) {
-    throw new Error(`Payload too large (${bodyWithCrc.length} bytes, max 4096 bytes)`);
+  if (bodyWithCrc.length > MAX_WIRE_BODY) {
+    throw new Error(`Payload too large (${bodyWithCrc.length} bytes, max ${MAX_WIRE_BODY} bytes)`);
   }
 
   // Build 4-byte header: [flags, lenHi, lenLo, crc8]
@@ -602,20 +656,22 @@ export function modulateFrame(wireBytes, profileId = 'SONIC', sampleRate = 48000
     symbols.push([p.preamblePattern[i] > 0 ? p.sync0 : p.sync1]);
   }
 
+  const lowFreqFor = (nibble) => (p.customLowFreqs ? p.customLowFreqs[nibble] : p.lowBase + nibble * p.df);
+
   if (p.dualTone) {
     for (let i = 0; i < wireBytes.length; i++) {
       const byte = wireBytes[i];
       const lo = byte & 0x0f;
       const hi = (byte >> 4) & 0x0f;
-      symbols.push([p.lowBase + lo * p.df, p.highBase + hi * p.df]);
+      symbols.push([lowFreqFor(lo), p.highBase + hi * p.df]);
     }
   } else {
     for (let i = 0; i < wireBytes.length; i++) {
       const byte = wireBytes[i];
       const hi = (byte >> 4) & 0x0f;
       const lo = byte & 0x0f;
-      symbols.push([p.lowBase + hi * p.df]);
-      symbols.push([p.lowBase + lo * p.df]);
+      symbols.push([lowFreqFor(hi)]);
+      symbols.push([lowFreqFor(lo)]);
     }
   }
 
@@ -623,16 +679,21 @@ export function modulateFrame(wireBytes, profileId = 'SONIC', sampleRate = 48000
   const pcm = new Float32Array(totalSamples);
   const twoPiOverSr = (2 * Math.PI) / sampleRate;
 
-  // Precompute raised-cosine Tukey window for 1 symbol
+  // Precompute raised-cosine Tukey window (or warm marimba decay for HARMONY!)
   const env = new Float32Array(symSamples);
   for (let n = 0; n < symSamples; n++) {
+    let e = 1.0;
     if (n < rampSamples) {
-      env[n] = 0.5 * (1 - Math.cos((Math.PI * n) / rampSamples));
+      e = 0.5 * (1 - Math.cos((Math.PI * n) / rampSamples));
     } else if (n >= symSamples - rampSamples) {
-      env[n] = 0.5 * (1 - Math.cos((Math.PI * (symSamples - 1 - n)) / rampSamples));
-    } else {
-      env[n] = 1.0;
+      e = 0.5 * (1 - Math.cos((Math.PI * (symSamples - 1 - n)) / rampSamples));
     }
+    if (p.musicalEnvelope) {
+      // Gentle warm chime contour (~1.0 -> 0.65 across symbol, stays strong across central Goertzel window!)
+      const frac = n / symSamples;
+      e *= 0.65 + 0.35 * Math.exp(-frac * 1.4);
+    }
+    env[n] = e;
   }
 
   const amplitude = p.dualTone ? 0.42 : 0.78;
@@ -713,7 +774,7 @@ export class SonicDemodulator {
     this.lowFreqs = [];
     this.highFreqs = [];
     for (let i = 0; i < 16; i++) {
-      this.lowFreqs.push(p.lowBase + i * p.df);
+      this.lowFreqs.push(p.customLowFreqs ? p.customLowFreqs[i] : p.lowBase + i * p.df);
       this.highFreqs.push(p.highBase + i * p.df);
     }
 
@@ -803,8 +864,16 @@ export class SonicDemodulator {
       const eRef = 0.5 * (er0 + er1);
 
       const totalSync = e0 + e1;
-      const pol = totalSync > 1e-11 ? (e0 - e1) / (totalSync + eRef * 1.5 + 1e-11) : 0;
-      const snr = totalSync / (eRef + 1e-10);
+      // Compute broadband energy in window so out-of-band tones (from another profile!) can never spoof a preamble lock
+      let winSq = 0;
+      for (let k = 0; k < this.syncWinSamples; k += 4) {
+        const s = this.ring[(startS + k) & this.ringMask];
+        winSq += s * s;
+      }
+      const winEnergy = (winSq / (this.syncWinSamples / 4)) * 0.25;
+      const inBandFloor = Math.max(eRef * 1.5, winEnergy * 0.12);
+      const pol = totalSync > 1e-11 ? (e0 - e1) / (totalSync + inBandFloor + 1e-11) : 0;
+      const snr = totalSync / (inBandFloor + 1e-10);
 
       const idx = this.hopCount % this.hopCap;
       this.hopPol[idx] = pol;
@@ -985,7 +1054,7 @@ export class SonicDemodulator {
     const bodyWithCrcLen = (h[1] << 8) | h[2];
     const expectedCrc8 = h[3];
 
-    if (version !== SONICDROP_VERSION || bodyWithCrcLen < 3 || bodyWithCrcLen > 4096 || crc8(h.subarray(0, 3)) !== expectedCrc8) {
+    if (version !== SONICDROP_VERSION || bodyWithCrcLen < 3 || bodyWithCrcLen > MAX_WIRE_BODY || crc8(h.subarray(0, 3)) !== expectedCrc8) {
       this._abortFrame('Invalid header checksum');
       return;
     }
@@ -1178,6 +1247,116 @@ export class SonicDemodulator {
     this.headerBytes = [];
     this.bodyBytes = [];
     this.decodedBodyChunks = [];
+  }
+}
+
+// ============================================================================
+// AUTO-BAND MULTI-PROFILE DEMODULATOR (Listens to SONIC+STEALTH+CHORD+HARMONY!)
+// ============================================================================
+
+export class MultiBandDemodulator {
+  constructor(sampleRate = 48000, callbacks = {}, profileIds = Object.keys(PROFILES)) {
+    this.sampleRate = sampleRate;
+    this.callbacks = callbacks;
+    this.profileIds = profileIds;
+    this.activeLockId = null;
+    this.levelAccum = 0;
+    this.levelSamples = 0;
+    this.levelPeak = 0;
+
+    this.demods = new Map();
+    for (const id of profileIds) {
+      const demod = new SonicDemodulator(id, sampleRate, {
+        getPassphrase: callbacks.getPassphrase,
+        onSyncTelemetry: (data) => {
+          if (this.activeLockId === null || this.activeLockId === id) {
+            if (callbacks.onSyncTelemetry) callbacks.onSyncTelemetry({ ...data, profile: id });
+          }
+        },
+        onLock: (data) => {
+          if (this.activeLockId && this.activeLockId !== id) return;
+          if (callbacks.onLock) callbacks.onLock(data);
+        },
+        onHeader: (data) => {
+          if (this.activeLockId && this.activeLockId !== id) return;
+          this.activeLockId = id;
+          if (callbacks.onAutoProfile) callbacks.onAutoProfile(id);
+          if (callbacks.onHeader) callbacks.onHeader(data);
+        },
+        onSymbol: (data) => {
+          if (this.activeLockId === id && callbacks.onSymbol) callbacks.onSymbol(data);
+        },
+        onProgress: (data) => {
+          if (this.activeLockId === id && callbacks.onProgress) callbacks.onProgress(data);
+        },
+        onAbort: (reason) => {
+          if (this.activeLockId === id) {
+            this.activeLockId = null;
+            this._resetOthers(id);
+            if (callbacks.onAbort) callbacks.onAbort(reason);
+          }
+        },
+        onPacket: (pkt) => {
+          if (this.activeLockId === id) {
+            this.activeLockId = null;
+            this._resetOthers(id);
+            if (callbacks.onPacket) callbacks.onPacket(pkt);
+          }
+        },
+        onError: (err) => {
+          if (this.activeLockId === id) {
+            this.activeLockId = null;
+            this._resetOthers(id);
+            if (callbacks.onError) callbacks.onError(err);
+          }
+        },
+      });
+      this.demods.set(id, demod);
+    }
+  }
+
+  _resetOthers(excludeId) {
+    for (const [id, d] of this.demods.entries()) {
+      if (id !== excludeId) d.reset();
+    }
+  }
+
+  reset() {
+    this.activeLockId = null;
+    for (const d of this.demods.values()) d.reset();
+  }
+
+  pushSamples(chunk) {
+    // Track live mic calibration level (dBFS + clipping)
+    if (this.callbacks.onAudioLevel) {
+      for (let i = 0; i < chunk.length; i++) {
+        const v = chunk[i];
+        const av = Math.abs(v);
+        this.levelAccum += v * v;
+        if (av > this.levelPeak) this.levelPeak = av;
+      }
+      this.levelSamples += chunk.length;
+      if (this.levelSamples >= Math.round(this.sampleRate * 0.06)) {
+        const rms = Math.sqrt(this.levelAccum / this.levelSamples);
+        const dbfs = 20 * Math.log10(Math.max(1e-6, rms));
+        const status = this.levelPeak >= 0.96 ? 'CLIPPING' : dbfs < -48 ? 'QUIET' : 'OPTIMAL';
+        this.callbacks.onAudioLevel({ rms, peak: this.levelPeak, dbfs, status });
+        this.levelAccum = 0;
+        this.levelSamples = 0;
+        this.levelPeak = 0;
+      }
+    }
+
+    if (this.activeLockId) {
+      const locked = this.demods.get(this.activeLockId);
+      if (locked) locked.pushSamples(chunk);
+      return;
+    }
+
+    for (const d of this.demods.values()) {
+      d.pushSamples(chunk);
+      if (this.activeLockId) break; // One band just locked — stop feeding others immediately!
+    }
   }
 }
 

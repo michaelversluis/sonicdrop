@@ -7,28 +7,35 @@ import {
   estimateTransmissionStats,
   modulateFrame,
   SonicDemodulator,
+  MultiBandDemodulator,
   encodeWav,
   simulateAcousticChannel,
+  generateRoomCode,
 } from './modem.js';
+import { renderQrSvg } from './qr.js';
 
 const te = new TextEncoder();
 
 // ============================================================================
-// PRESETS FOR 1-CLICK VIRAL DEMOS
+// PRESETS FOR REAL-WORLD & 1-CLICK DEMOS
 // ============================================================================
 
 const DEMO_PRESETS = {
-  manifesto: {
+  env: {
     type: 'text',
-    value: 'AirDrop over sound waves — zero Wi-Fi, zero Bluetooth, zero servers. 🔊⚡',
+    value: 'API_ENDPOINT=https://api.example.internal\nSERVICE_TOKEN=tok_demo_84f92a7c11\nWEBHOOK_SIGNING=whsec_demo_49b10e',
+  },
+  wifi: {
+    type: 'text',
+    value: 'WIFI:T:WPA;S:StudioAirGap;P:4c0ust1c-M0d3m!26;;',
   },
   secret: {
     type: 'text',
     value: 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI-SONICDROP-AIRGAP-2026',
   },
-  wifi: {
+  manifesto: {
     type: 'text',
-    value: 'WIFI:T:WPA;S:StudioAirGap;P:4c0ust1c-M0d3m!26;;',
+    value: 'Encrypted AirDrop over sound waves — zero Wi-Fi, zero Bluetooth, zero servers. 🔊⚡',
   },
   svg: {
     type: 'file',
@@ -46,6 +53,10 @@ const DEMO_PRESETS = {
 
 const state = {
   profileId: 'SONIC',
+  autoBand: true,
+  autoBurn: true,
+  loopMode: false,
+  loopTimer: null,
   audioCtx: null,
   analyser: null,
   micStream: null,
@@ -56,7 +67,7 @@ const state = {
   txSourceNode: null,
   txCancelToken: 0,
   demod: null,
-  attachedFile: null, // { filename, mime, data: Uint8Array }
+  attachedFile: null,
   rxStateLabel: 'IDLE',
   toneEnergyLow: new Float32Array(16),
   toneEnergyHigh: new Float32Array(16),
@@ -67,12 +78,8 @@ const state = {
   lastRepaired: 0,
   decodedCount: 0,
   liveOscBuffer: new Float32Array(512),
-  simWaveCursor: null,
+  pingHideTimer: null,
 };
-
-// ============================================================================
-// DOM REFERENCES
-// ============================================================================
 
 const $ = (id) => document.getElementById(id);
 
@@ -80,6 +87,10 @@ const els = {
   profileBtns: Array.from(document.querySelectorAll('.profile-btn')),
   sampleRateReadout: $('sampleRateReadout'),
   bandReadout: $('bandReadout'),
+  pairPhoneBtn: $('pairPhoneBtn'),
+  pairDialog: $('pairDialog'),
+  pairQrWrap: $('pairQrWrap'),
+  pairUrlNote: $('pairUrlNote'),
   stateBadge: $('stateBadge'),
   stateText: $('stateText'),
   snrReadout: $('snrReadout'),
@@ -102,9 +113,12 @@ const els = {
   txCryptoBar: $('txCryptoBar'),
   txCryptoPill: $('txCryptoPill'),
   txPassphrase: $('txPassphrase'),
+  genRoomCodeBtn: $('genRoomCodeBtn'),
   toggleTxPassBtn: $('toggleTxPassBtn'),
   txBtn: $('txBtn'),
   virtualAirBtn: $('virtualAirBtn'),
+  pingBtn: $('pingBtn'),
+  loopToggleBtn: $('loopToggleBtn'),
   exportWavBtn: $('exportWavBtn'),
   txProgress: $('txProgress'),
   txProgressLabel: $('txProgressLabel'),
@@ -121,12 +135,18 @@ const els = {
   simDriftVal: $('simDriftVal'),
 
   // RX
+  autoBandBtn: $('autoBandBtn'),
+  autoBurnBtn: $('autoBurnBtn'),
   micBtn: $('micBtn'),
   decodeWavBtn: $('decodeWavBtn'),
   wavFileInput: $('wavFileInput'),
+  micMeter: $('micMeter'),
+  micMeterFill: $('micMeterFill'),
+  micMeterStatus: $('micMeterStatus'),
   rxCryptoBar: $('rxCryptoBar'),
   rxCryptoPill: $('rxCryptoPill'),
   rxPassphrase: $('rxPassphrase'),
+  pingBanner: $('pingBanner'),
   rxProgress: $('rxProgress'),
   rxProgressLabel: $('rxProgressLabel'),
   rxProgressPct: $('rxProgressPct'),
@@ -136,7 +156,7 @@ const els = {
 };
 
 // ============================================================================
-// AUDIO CONTEXT & ANALYSER SETUP
+// AUDIO CONTEXT & DEMODULATOR SETUP (AUTO-BAND + SINGLE-BAND)
 // ============================================================================
 
 function ensureAudioContext() {
@@ -154,26 +174,42 @@ function ensureAudioContext() {
   return state.audioCtx;
 }
 
-function createDemodulator(sampleRate) {
-  return new SonicDemodulator(state.profileId, sampleRate, {
+function buildDemodCallbacks() {
+  return {
     getPassphrase: () => els.rxPassphrase.value,
+    onAutoProfile: (detectedId) => {
+      if (detectedId && detectedId !== state.profileId) {
+        selectProfile(detectedId, { keepDemod: true });
+      }
+    },
+    onAudioLevel: ({ dbfs, status }) => {
+      if (!state.micArmed) return;
+      const pct = Math.max(2, Math.min(100, ((dbfs + 60) / 56) * 100));
+      const color = status === 'CLIPPING' ? '#ff4757' : status === 'QUIET' ? '#58667d' : 'var(--accent)';
+      els.micMeterFill.style.setProperty('--mic-pct', `${pct.toFixed(0)}%`);
+      els.micMeterFill.style.setProperty('--mic-color', color);
+      els.micMeterStatus.textContent = `${dbfs.toFixed(0)} dBFS · ${status}`;
+    },
     onSyncTelemetry: ({ e0, e1 }) => {
       state.syncEnergy[0] = Math.max(state.syncEnergy[0] * 0.7, Math.min(1, Math.sqrt(e0) * 6));
       state.syncEnergy[1] = Math.max(state.syncEnergy[1] * 0.7, Math.min(1, Math.sqrt(e1) * 6));
     },
-    onLock: ({ corr }) => {
-      setHudState('LOCKED', `PREAMBLE LOCK (${(corr * 100).toFixed(0)}%)`);
-      els.rxProgressLabel.textContent = 'Preamble locked · Decoding RS(8,4) header...';
+    onLock: ({ corr, profile }) => {
+      setHudState('LOCKED', `${profile} LOCK (${(corr * 100).toFixed(0)}%)`);
+      els.rxProgressLabel.textContent = `${profile} preamble locked · Decoding RS(8,4) header...`;
       els.rxProgress.value = 0.05;
       els.rxProgressPct.textContent = '5%';
     },
-    onHeader: ({ bodyWithCrcLen, etaSec, headerRepaired }) => {
+    onHeader: ({ bodyWithCrcLen, etaSec, headerRepaired, type }) => {
       state.lastRepaired = headerRepaired;
       updateEccMetric(headerRepaired);
-      setHudState('LOCKED', `RECEIVING ${bodyWithCrcLen}B · ETA ${etaSec.toFixed(1)}s`);
-      els.rxProgressLabel.textContent = `Receiving ${bodyWithCrcLen} B (ETA ${etaSec.toFixed(1)}s)...`;
-      els.liveStreamBox.hidden = false;
-      els.liveStreamBox.textContent = 'Listening for RS(32,24) blocks...';
+      const kind = type === PAYLOAD_TYPES.PING ? 'RANGE PING' : `${bodyWithCrcLen}B`;
+      setHudState('LOCKED', `RECEIVING ${kind} · ETA ${etaSec.toFixed(1)}s`);
+      els.rxProgressLabel.textContent = `Receiving ${kind} (ETA ${etaSec.toFixed(1)}s)...`;
+      if (type !== PAYLOAD_TYPES.PING) {
+        els.liveStreamBox.hidden = false;
+        els.liveStreamBox.textContent = 'Listening for RS(32,24) blocks...';
+      }
     },
     onSymbol: ({ low, high, lowPowers, highPowers, snrDb }) => {
       state.activeLowBin = low;
@@ -209,26 +245,57 @@ function createDemodulator(sampleRate) {
       els.rxProgress.value = 0;
       els.rxProgressPct.textContent = '0%';
       els.liveStreamBox.hidden = true;
-      setHudState(state.micArmed ? 'LISTENING' : 'IDLE', state.micArmed ? 'LISTENING ON MIC' : 'IDLE');
+      setHudState(state.micArmed ? 'LISTENING' : 'IDLE', state.micArmed ? listenBannerText() : 'IDLE');
     },
     onPacket: (pkt) => {
       els.rxProgress.value = pkt.ok ? 1 : 0;
       els.rxProgressPct.textContent = pkt.ok ? '100%' : 'ERR';
+      els.liveStreamBox.hidden = true;
+      updateEccMetric(pkt.repairedBytes);
+
+      if (pkt.type === PAYLOAD_TYPES.PING && pkt.ok) {
+        showPingBanner(`✓ ACOUSTIC LINK STRONG (${pkt.profile}) · ${pkt.avgSnrDb.toFixed(1)} dB SNR · READY FOR DATA`);
+        els.rxProgressLabel.textContent = `Range Ping OK (${pkt.profile} · ${pkt.avgSnrDb.toFixed(1)} dB SNR)`;
+        setHudState(state.micArmed ? 'LISTENING' : 'VERIFIED', `PING OK · ${pkt.avgSnrDb.toFixed(1)} dB`);
+        return;
+      }
+
       els.rxProgressLabel.textContent = pkt.ok
         ? `Verified packet (${pkt.bytes.length} B · ${pkt.repairedBytes} B RS-repaired)`
         : 'CRC-16 mismatch (noise exceeded RS limit)';
-      els.liveStreamBox.hidden = true;
-      updateEccMetric(pkt.repairedBytes);
       addDecodedCard(pkt);
       setHudState(
         state.micArmed ? 'LISTENING' : (pkt.ok ? 'VERIFIED' : 'IDLE'),
-        state.micArmed ? 'LISTENING ON MIC' : (pkt.ok ? 'PACKET VERIFIED · CRC-16 OK' : 'CRC MISMATCH')
+        state.micArmed ? listenBannerText() : (pkt.ok ? 'PACKET VERIFIED · CRC-16 OK' : 'CRC MISMATCH')
       );
       els.liveStatusSr.textContent = pkt.ok
         ? `SonicDrop decoded verified message (${pkt.bytes.length} bytes)`
         : 'SonicDrop frame failed CRC check';
     },
-  });
+  };
+}
+
+function listenBannerText() {
+  return state.autoBand ? 'LISTENING · AUTO-BAND (ALL 4)' : `LISTENING · ${state.profileId}`;
+}
+
+function createDemodulator(sampleRate, forceSingleProfile = null) {
+  const cb = buildDemodCallbacks();
+  if (forceSingleProfile) {
+    return new SonicDemodulator(forceSingleProfile, sampleRate, cb);
+  }
+  return state.autoBand
+    ? new MultiBandDemodulator(sampleRate, cb)
+    : new SonicDemodulator(state.profileId, sampleRate, cb);
+}
+
+function showPingBanner(msg) {
+  clearTimeout(state.pingHideTimer);
+  els.pingBanner.textContent = msg;
+  els.pingBanner.hidden = false;
+  state.pingHideTimer = setTimeout(() => {
+    els.pingBanner.hidden = true;
+  }, 6000);
 }
 
 function setHudState(badgeState, text) {
@@ -272,7 +339,7 @@ async function updatePacketStats() {
   try {
     const hasContent = Boolean(state.attachedFile || els.payloadInput.value.trim());
     if (!hasContent) {
-      els.packetStats.textContent = 'Ready · Max ~2.5 KB';
+      els.packetStats.textContent = 'Ready · Max ~8 KB';
       return;
     }
     const frame = await prepareCurrentFrame();
@@ -287,22 +354,10 @@ async function updatePacketStats() {
 }
 
 // ============================================================================
-// TRANSMIT OVER SPEAKER (REAL WEB AUDIO OUTPUT)
+// TRANSMIT OVER SPEAKER (INCLUDING LOOP CAROUSEL & ACOUSTIC RANGE PING!)
 // ============================================================================
 
-async function transmitOverSpeaker() {
-  if (state.transmitting) {
-    stopTransmission();
-    return;
-  }
-  let frame;
-  try {
-    frame = await prepareCurrentFrame();
-  } catch (err) {
-    els.txProgressLabel.textContent = err.message;
-    return;
-  }
-
+async function playFrameOverSpeaker(frame, labelPrefix = 'Transmitting') {
   const ctx = ensureAudioContext();
   const mod = modulateFrame(frame.wire, state.profileId, ctx.sampleRate);
 
@@ -317,14 +372,13 @@ async function transmitOverSpeaker() {
   const token = ++state.txCancelToken;
   state.transmitting = true;
   state.txSourceNode = src;
-  els.txBtn.textContent = '■ STOP TRANSMISSION';
+  els.txBtn.textContent = state.loopMode ? '■ STOP LOOP BROADCAST' : '■ STOP TRANSMISSION';
   setHudState('TRANSMITTING', `TX ${state.profileId} · ${mod.durationSec.toFixed(1)}s`);
-  els.txProgressLabel.textContent = `Transmitting ${frame.totalWireBytes} wire bytes (${state.profileId})...`;
+  els.txProgressLabel.textContent = `${labelPrefix} ${frame.totalWireBytes} wire bytes (${state.profileId})...`;
 
   const startTime = ctx.currentTime;
   src.start();
 
-  // Animate progress & TX tone matrix
   const p = PROFILES[state.profileId];
   const symSec = p.symbolMs / 1000;
   const leadSec = 0.08;
@@ -336,7 +390,6 @@ async function transmitOverSpeaker() {
     els.txProgress.value = frac;
     els.txProgressPct.textContent = `${Math.round(frac * 100)}%`;
 
-    // Highlight currently transmitting tones on the Tone-Lock Matrix
     const symIdx = Math.floor((elapsed - leadSec) / symSec);
     state.toneEnergyLow.fill(0);
     state.toneEnergyHigh.fill(0);
@@ -365,27 +418,68 @@ async function transmitOverSpeaker() {
       }
     }
 
-    if (frac < 1) {
-      requestAnimationFrame(tickTx);
-    }
+    if (frac < 1) requestAnimationFrame(tickTx);
   };
   requestAnimationFrame(tickTx);
 
-  src.onended = () => {
-    if (state.txCancelToken !== token) return;
-    state.transmitting = false;
-    state.txSourceNode = null;
-    els.txBtn.textContent = '▶ TRANSMIT OVER SPEAKER';
-    els.txProgress.value = 1;
-    els.txProgressPct.textContent = '100%';
-    els.txProgressLabel.textContent = `Transmitted ${frame.totalWireBytes} B (${mod.durationSec.toFixed(2)}s)`;
-    state.activeLowBin = -1;
-    state.activeHighBin = -1;
-    setHudState(state.micArmed ? 'LISTENING' : 'IDLE', state.micArmed ? 'LISTENING ON MIC' : 'TX COMPLETE');
-  };
+  return new Promise((resolve) => {
+    src.onended = () => {
+      if (state.txCancelToken !== token) return resolve(false);
+      state.transmitting = false;
+      state.txSourceNode = null;
+      els.txProgress.value = 1;
+      els.txProgressPct.textContent = '100%';
+      state.activeLowBin = -1;
+      state.activeHighBin = -1;
+      els.txBtn.textContent = '▶ TRANSMIT OVER SPEAKER';
+      els.txProgressLabel.textContent = `Transmitted ${frame.totalWireBytes} B (${mod.durationSec.toFixed(2)}s)`;
+      setHudState(state.micArmed ? 'LISTENING' : 'IDLE', state.micArmed ? listenBannerText() : 'TX COMPLETE');
+      resolve(true);
+    };
+  });
+}
+
+async function transmitOverSpeaker() {
+  if (state.transmitting || state.loopTimer) {
+    stopTransmission();
+    return;
+  }
+  let frame;
+  try {
+    frame = await prepareCurrentFrame();
+  } catch (err) {
+    els.txProgressLabel.textContent = err.message;
+    return;
+  }
+
+  const finished = await playFrameOverSpeaker(frame, state.loopMode ? 'Loop broadcasting' : 'Transmitting');
+  if (finished && state.loopMode) {
+    els.txProgressLabel.textContent = 'Carousel pause (1.2s before next loop)...';
+    els.txBtn.textContent = '■ STOP LOOP BROADCAST';
+    state.loopTimer = setTimeout(() => {
+      state.loopTimer = null;
+      if (state.loopMode) transmitOverSpeaker();
+    }, 1200);
+  }
+}
+
+async function sendRangePing() {
+  if (state.transmitting || state.loopTimer) stopTransmission();
+  const prevLoop = state.loopMode;
+  state.loopMode = false;
+  const pingFrame = await buildFrame({
+    type: PAYLOAD_TYPES.PING,
+    payloadBytes: te.encode('PING'),
+    compress: false,
+    passphrase: '',
+  });
+  await playFrameOverSpeaker(pingFrame, 'Range Ping');
+  state.loopMode = prevLoop;
 }
 
 function stopTransmission() {
+  clearTimeout(state.loopTimer);
+  state.loopTimer = null;
   state.txCancelToken++;
   if (state.txSourceNode) {
     try { state.txSourceNode.stop(); } catch {}
@@ -394,7 +488,7 @@ function stopTransmission() {
   state.transmitting = false;
   els.txBtn.textContent = '▶ TRANSMIT OVER SPEAKER';
   els.txProgressLabel.textContent = 'Transmission stopped';
-  setHudState(state.micArmed ? 'LISTENING' : 'IDLE', state.micArmed ? 'LISTENING ON MIC' : 'IDLE');
+  setHudState(state.micArmed ? 'LISTENING' : 'IDLE', state.micArmed ? listenBannerText() : 'IDLE');
 }
 
 // ============================================================================
@@ -402,7 +496,7 @@ function stopTransmission() {
 // ============================================================================
 
 async function runVirtualAirTest() {
-  if (state.transmitting) stopTransmission();
+  if (state.transmitting || state.loopTimer) stopTransmission();
   let frame;
   try {
     frame = await prepareCurrentFrame();
@@ -431,7 +525,6 @@ async function runVirtualAirTest() {
     seed: (Date.now() & 0xffff) || 1337,
   });
 
-  // Also play the simulated room audio quietly through speaker + analyser if AudioContext allowed
   try {
     const ctx = ensureAudioContext();
     const audioBuf = ctx.createBuffer(1, noisyPcm.length, rxRate);
@@ -440,13 +533,14 @@ async function runVirtualAirTest() {
     src.buffer = audioBuf;
     const gain = ctx.createGain();
     gain.gain.value = 0.25;
-    src.connect(state.analyser); // analyser stays a dead-end tap so mic never feeds back to speakers
+    src.connect(state.analyser);
     src.connect(gain);
     gain.connect(ctx.destination);
     src.start();
     state.txSourceNode = src;
   } catch {}
 
+  // Even Virtual Air Test uses the selected Auto-Band or Single-Band receiver!
   const demod = createDemodulator(rxRate);
   state.transmitting = true;
   const token = ++state.txCancelToken;
@@ -455,14 +549,13 @@ async function runVirtualAirTest() {
   els.txProgressLabel.textContent = `Virtual Air (${driftTag}, noise ${(noiseLevel * 100).toFixed(0)}%, ${burstCount} claps)...`;
   setHudState('TRANSMITTING', `VIRTUAL AIR TEST (${state.profileId})`);
 
-  // Stream through real demodulator at ~2.5x real-time so the visualizer & progress bar feel alive
   const totalLen = noisyPcm.length;
-  const trail = new Float32Array(Math.round(rxRate * 0.2));
+  const trail = new Float32Array(Math.round(rxRate * 0.25));
   const fullStream = new Float32Array(totalLen + trail.length);
   fullStream.set(noisyPcm, 0);
 
   let cursor = 0;
-  const samplesPerFrame = Math.round(rxRate * 0.045); // ~2.7x real time @ 60fps
+  const samplesPerFrame = Math.round(rxRate * 0.045);
 
   const pump = () => {
     if (state.txCancelToken !== token) return;
@@ -470,7 +563,6 @@ async function runVirtualAirTest() {
     const slice = fullStream.subarray(cursor, end);
     demod.pushSamples(slice);
 
-    // Feed local oscilloscope preview buffer
     const copyLen = Math.min(state.liveOscBuffer.length, slice.length);
     state.liveOscBuffer.set(slice.subarray(0, copyLen));
 
@@ -490,7 +582,7 @@ async function runVirtualAirTest() {
 }
 
 // ============================================================================
-// REAL MICROPHONE RECEIVER (Zero AEC/AGC/NS — Works Over file:// & https://)
+// REAL MICROPHONE RECEIVER (Raw Bypass + Auto-Band + Live Level Meter)
 // ============================================================================
 
 async function toggleMicrophone() {
@@ -518,11 +610,8 @@ async function toggleMicrophone() {
     state.micStream = stream;
     state.micSource = ctx.createMediaStreamSource(stream);
     state.demod = createDemodulator(ctx.sampleRate);
-
-    // Connect mic to analyser for live FFT waterfall
     state.micSource.connect(state.analyser);
 
-    // Use AudioWorklet via Blob URL when available, fallback cleanly to ScriptProcessorNode
     let attachedWorklet = false;
     if (ctx.audioWorklet && window.isSecureContext) {
       try {
@@ -541,11 +630,8 @@ async function toggleMicrophone() {
         URL.revokeObjectURL(blobUrl);
         const node = new AudioWorkletNode(ctx, 'sonic-capture');
         node.port.onmessage = (ev) => {
-          if (state.micArmed && state.demod) {
-            state.demod.pushSamples(ev.data);
-          }
+          if (state.micArmed && state.demod) state.demod.pushSamples(ev.data);
         };
-        // Connect to silent gain to keep AudioWorklet graph alive in all browsers
         const silent = ctx.createGain();
         silent.gain.value = 0;
         state.micSource.connect(node);
@@ -562,8 +648,7 @@ async function toggleMicrophone() {
       const proc = ctx.createScriptProcessor(2048, 1, 1);
       proc.onaudioprocess = (ev) => {
         if (!state.micArmed || !state.demod) return;
-        const input = ev.inputBuffer.getChannelData(0);
-        state.demod.pushSamples(input);
+        state.demod.pushSamples(ev.inputBuffer.getChannelData(0));
       };
       const silent = ctx.createGain();
       silent.gain.value = 0;
@@ -574,10 +659,11 @@ async function toggleMicrophone() {
     }
 
     state.micArmed = true;
+    els.micMeter.hidden = false;
     els.micBtn.setAttribute('aria-pressed', 'true');
     els.micBtn.textContent = '● LISTENING (CLICK TO DISARM)';
-    els.rxProgressLabel.textContent = `Mic armed (${(ctx.sampleRate / 1000).toFixed(1)} kHz · raw bypass) · Waiting for Barker-7 preamble`;
-    setHudState('LISTENING', `LISTENING · ${state.profileId}`);
+    els.rxProgressLabel.textContent = `Mic armed (${(ctx.sampleRate / 1000).toFixed(1)} kHz · raw bypass · ${state.autoBand ? 'Auto-Band' : state.profileId})`;
+    setHudState('LISTENING', listenBannerText());
   } catch (err) {
     els.rxProgressLabel.textContent = `Mic access denied or unavailable: ${err.message}`;
   }
@@ -585,6 +671,7 @@ async function toggleMicrophone() {
 
 function disarmMicrophone() {
   state.micArmed = false;
+  els.micMeter.hidden = true;
   if (state.micProcessor) {
     try { state.micProcessor.disconnect(); } catch {}
     state.micProcessor = null;
@@ -604,7 +691,7 @@ function disarmMicrophone() {
 }
 
 // ============================================================================
-// WAV EXPORT & WAV FILE DECODE (Share Secrets Inside X Videos / Audio Clips!)
+// WAV EXPORT & AUTO-BAND WAV DECODE
 // ============================================================================
 
 async function exportWavFile() {
@@ -629,39 +716,31 @@ async function exportWavFile() {
 async function decodeUploadedWav(file) {
   try {
     const ctx = ensureAudioContext();
-    els.rxProgressLabel.textContent = `Decoding audio file "${file.name}"...`;
+    els.rxProgressLabel.textContent = `Decoding audio file "${file.name}" across all 4 bands...`;
     const arrayBuf = await file.arrayBuffer();
     const audioBuf = await ctx.decodeAudioData(arrayBuf);
     const pcm = audioBuf.getChannelData(0);
 
-    // Auto-try selected profile first, then fallback to remaining profiles!
-    const tryOrder = [state.profileId, ...Object.keys(PROFILES).filter((k) => k !== state.profileId)];
     let gotPacket = false;
+    const demod = new MultiBandDemodulator(audioBuf.sampleRate, {
+      getPassphrase: () => els.rxPassphrase.value,
+      onPacket: (pkt) => {
+        if (pkt.ok) {
+          gotPacket = true;
+          addDecodedCard(pkt);
+          els.rxProgress.value = 1;
+          els.rxProgressPct.textContent = '100%';
+          els.rxProgressLabel.textContent = `Decoded "${file.name}" (${pkt.profile})!`;
+        }
+      },
+    });
 
-    for (const profId of tryOrder) {
-      let matched = false;
-      const demod = new SonicDemodulator(profId, audioBuf.sampleRate, {
-        getPassphrase: () => els.rxPassphrase.value,
-        onPacket: (pkt) => {
-          if (pkt.ok) {
-            matched = true;
-            gotPacket = true;
-            addDecodedCard(pkt);
-            els.rxProgress.value = 1;
-            els.rxProgressPct.textContent = '100%';
-            els.rxProgressLabel.textContent = `Decoded "${file.name}" using ${profId} profile!`;
-          }
-        },
-      });
-
-      const chunk = 2048;
-      for (let i = 0; i < pcm.length; i += chunk) {
-        demod.pushSamples(pcm.subarray(i, Math.min(i + chunk, pcm.length)));
-      }
-      demod.pushSamples(new Float32Array(Math.round(audioBuf.sampleRate * 0.25)));
-      await new Promise((r) => setTimeout(r, 30));
-      if (matched) break;
+    const chunk = 2048;
+    for (let i = 0; i < pcm.length; i += chunk) {
+      demod.pushSamples(pcm.subarray(i, Math.min(i + chunk, pcm.length)));
     }
+    demod.pushSamples(new Float32Array(Math.round(audioBuf.sampleRate * 0.25)));
+    await new Promise((r) => setTimeout(r, 40));
 
     if (!gotPacket) {
       els.rxProgressLabel.textContent = `No valid SonicDrop signal detected in "${file.name}".`;
@@ -672,10 +751,72 @@ async function decodeUploadedWav(file) {
 }
 
 // ============================================================================
-// DECODED MESSAGE INBOX RENDERER
+// SMART PAYLOAD PARSERS (.env, Wi-Fi QR, URLs) + AUTO-BURN MEMORY WIPE
 // ============================================================================
 
+function parseEnvPayload(text) {
+  if (!text) return null;
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  if (lines.length === 0) return null;
+  const entries = [];
+  for (const line of lines) {
+    const m = /^([A-Z_][A-Z0-9_]{1,60})=(.*)$/.exec(line);
+    if (!m) return null;
+    entries.push({ key: m[1], val: m[2] });
+  }
+  return entries.length > 0 ? entries : null;
+}
+
+function parseWifiPayload(text) {
+  if (!text || !text.startsWith('WIFI:')) return null;
+  const ssid = /S:([^;]*)/.exec(text)?.[1] || '';
+  const pass = /P:([^;]*)/.exec(text)?.[1] || '';
+  const auth = /T:([^;]*)/.exec(text)?.[1] || 'WPA';
+  if (!ssid) return null;
+  return { ssid, pass, auth, raw: text };
+}
+
+function isUrlPayload(text) {
+  if (!text || text.includes('\n')) return false;
+  return /^https?:\/\/[^\s]+$/i.test(text.trim());
+}
+
+function scheduleBurn(card, pkt, badgesEl) {
+  if (card._burnTimer) clearInterval(card._burnTimer);
+  if (!state.autoBurn || pkt.locked || !pkt.ok) return;
+
+  let secsLeft = 30;
+  const burnBadge = document.createElement('span');
+  burnBadge.className = 'badge burn-badge';
+  burnBadge.textContent = `🔥 BURNS IN ${secsLeft}s`;
+  badgesEl.appendChild(burnBadge);
+
+  const shred = () => {
+    clearInterval(card._burnTimer);
+    // Zero sensitive byte buffers in RAM before removing from DOM
+    if (pkt.bytes && pkt.bytes.fill) pkt.bytes.fill(0);
+    if (pkt.ciphertext && pkt.ciphertext.fill) pkt.ciphertext.fill(0);
+    pkt.text = null;
+    pkt.file = null;
+    card.remove();
+    if (!els.inboxList.querySelector('.rx-card')) {
+      els.inboxEmpty.hidden = false;
+    }
+  };
+
+  card._shred = shred;
+  card._burnTimer = setInterval(() => {
+    secsLeft--;
+    if (secsLeft <= 0) {
+      shred();
+    } else {
+      burnBadge.textContent = `🔥 BURNS IN ${secsLeft}s`;
+    }
+  }, 1000);
+}
+
 function renderCardContents(card, pkt) {
+  if (card._burnTimer) clearInterval(card._burnTimer);
   card.innerHTML = '';
   card.className = `rx-card${pkt.ok ? '' : ' error'}`;
 
@@ -714,6 +855,7 @@ function renderCardContents(card, pkt) {
 
   card.appendChild(badges);
 
+  // 1. LOCKED VAULT CARD
   if (pkt.encrypted && pkt.locked && pkt.ciphertext) {
     const vault = document.createElement('div');
     vault.className = 'vault-box';
@@ -778,6 +920,10 @@ function renderCardContents(card, pkt) {
     return;
   }
 
+  // Schedule auto-burn countdown on unlocked cards when Auto-Burn is armed
+  scheduleBurn(card, pkt, badges);
+
+  // 2. FILE CARD
   if (pkt.type === PAYLOAD_TYPES.FILE && pkt.file) {
     const box = document.createElement('div');
     box.className = 'rx-file-preview';
@@ -825,28 +971,226 @@ function renderCardContents(card, pkt) {
     box.appendChild(left);
     box.appendChild(dlBtn);
     card.appendChild(box);
-  } else {
-    const pre = document.createElement('pre');
-    pre.className = 'rx-payload';
-    pre.textContent = pkt.text || '';
-    card.appendChild(pre);
+    appendBurnButton(card);
+    return;
+  }
+
+  const text = pkt.text || '';
+
+  // 3. SMART WI-FI CARD WITH SCANNABLE JOIN QR!
+  const wifi = parseWifiPayload(text);
+  if (wifi) {
+    const wifiBox = document.createElement('div');
+    wifiBox.className = 'wifi-card-body';
+
+    const details = document.createElement('div');
+    details.style.display = 'flex';
+    details.style.flexDirection = 'column';
+    details.style.gap = '4px';
+
+    const heading = document.createElement('strong');
+    heading.style.fontFamily = 'var(--font-mono)';
+    heading.style.fontSize = '0.86rem';
+    heading.textContent = `📶 Wi-Fi: ${wifi.ssid}`;
+
+    const meta = document.createElement('div');
+    meta.style.fontFamily = 'var(--font-mono)';
+    meta.style.fontSize = '0.74rem';
+    meta.style.color = 'var(--text-dim)';
+    meta.textContent = `Security: ${wifi.auth} · Scan QR with iOS/Android to join`;
+
+    const passLine = document.createElement('div');
+    passLine.style.fontFamily = 'var(--font-mono)';
+    passLine.style.fontSize = '0.76rem';
+    passLine.textContent = `Password: ${'•'.repeat(Math.min(16, Math.max(6, wifi.pass.length)))}`;
+    let revealed = false;
+
+    const btnRow = document.createElement('div');
+    btnRow.style.display = 'flex';
+    btnRow.style.gap = '6px';
+    btnRow.style.marginTop = '4px';
+
+    const revBtn = document.createElement('button');
+    revBtn.type = 'button';
+    revBtn.className = 'mini-btn';
+    revBtn.textContent = '👁 Reveal';
+    revBtn.addEventListener('click', () => {
+      revealed = !revealed;
+      passLine.textContent = revealed ? `Password: ${wifi.pass}` : `Password: ${'•'.repeat(Math.min(16, Math.max(6, wifi.pass.length)))}`;
+      revBtn.textContent = revealed ? 'Hide' : '👁 Reveal';
+    });
+
+    const cpBtn = document.createElement('button');
+    cpBtn.type = 'button';
+    cpBtn.className = 'mini-btn';
+    cpBtn.textContent = 'Copy Password';
+    cpBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(wifi.pass);
+        cpBtn.textContent = 'Copied ✓';
+        setTimeout(() => (cpBtn.textContent = 'Copy Password'), 1400);
+      } catch {}
+    });
+
+    btnRow.appendChild(revBtn);
+    btnRow.appendChild(cpBtn);
+    details.appendChild(heading);
+    details.appendChild(meta);
+    details.appendChild(passLine);
+    details.appendChild(btnRow);
+
+    const qrWrap = document.createElement('div');
+    qrWrap.className = 'wifi-qr-mini';
+    qrWrap.setAttribute('aria-label', `Wi-Fi Join QR code for ${wifi.ssid}`);
+    try {
+      qrWrap.innerHTML = renderQrSvg(wifi.raw, { fg: '#07090d', bg: '#ffffff', quietZone: 2 });
+    } catch {}
+
+    wifiBox.appendChild(details);
+    wifiBox.appendChild(qrWrap);
+    card.appendChild(wifiBox);
+    appendBurnButton(card);
+    return;
+  }
+
+  // 4. SMART .env MASKED SECRETS CARD!
+  const envEntries = parseEnvPayload(text);
+  if (envEntries) {
+    const rowsWrap = document.createElement('div');
+    rowsWrap.className = 'env-rows';
+
+    for (const item of envEntries) {
+      const row = document.createElement('div');
+      row.className = 'env-row';
+
+      const kEl = document.createElement('span');
+      kEl.className = 'env-key';
+      kEl.textContent = `${item.key}=`;
+
+      const vEl = document.createElement('span');
+      vEl.className = 'env-val';
+      const masked = '•'.repeat(Math.min(18, Math.max(6, item.val.length)));
+      vEl.textContent = masked;
+      let shown = false;
+
+      const revBtn = document.createElement('button');
+      revBtn.type = 'button';
+      revBtn.className = 'mini-btn';
+      revBtn.textContent = '👁';
+      revBtn.title = 'Reveal value';
+      revBtn.addEventListener('click', () => {
+        shown = !shown;
+        vEl.textContent = shown ? item.val : masked;
+      });
+
+      const cpBtn = document.createElement('button');
+      cpBtn.type = 'button';
+      cpBtn.className = 'mini-btn';
+      cpBtn.textContent = 'Copy';
+      cpBtn.addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(item.val);
+          cpBtn.textContent = '✓';
+          setTimeout(() => (cpBtn.textContent = 'Copy'), 1200);
+        } catch {}
+      });
+
+      row.appendChild(kEl);
+      row.appendChild(vEl);
+      row.appendChild(revBtn);
+      row.appendChild(cpBtn);
+      rowsWrap.appendChild(row);
+    }
+
+    card.appendChild(rowsWrap);
 
     const actions = document.createElement('div');
     actions.className = 'rx-card-actions';
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'mini-btn';
-    copyBtn.textContent = 'Copy';
-    copyBtn.addEventListener('click', async () => {
+
+    const dlEnv = document.createElement('button');
+    dlEnv.type = 'button';
+    dlEnv.className = 'mini-btn';
+    dlEnv.textContent = '↓ Download .env';
+    dlEnv.addEventListener('click', () => {
+      const blob = new Blob([text + '\n'], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = '.env';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    });
+
+    const cpAll = document.createElement('button');
+    cpAll.type = 'button';
+    cpAll.className = 'mini-btn';
+    cpAll.textContent = 'Copy All';
+    cpAll.addEventListener('click', async () => {
       try {
-        await navigator.clipboard.writeText(pkt.text || '');
-        copyBtn.textContent = 'Copied ✓';
-        setTimeout(() => (copyBtn.textContent = 'Copy'), 1400);
+        await navigator.clipboard.writeText(text);
+        cpAll.textContent = 'Copied ✓';
+        setTimeout(() => (cpAll.textContent = 'Copy All'), 1400);
       } catch {}
     });
-    actions.appendChild(copyBtn);
+
+    actions.appendChild(dlEnv);
+    actions.appendChild(cpAll);
+    if (card._shred) actions.appendChild(makeBurnNowBtn(card));
     card.appendChild(actions);
+    return;
   }
+
+  // 5. STANDARD TEXT / URL CARD
+  const pre = document.createElement('pre');
+  pre.className = 'rx-payload';
+  pre.textContent = text;
+  card.appendChild(pre);
+
+  const actions = document.createElement('div');
+  actions.className = 'rx-card-actions';
+
+  if (isUrlPayload(text)) {
+    const openLink = document.createElement('a');
+    openLink.href = text.trim();
+    openLink.target = '_blank';
+    openLink.rel = 'noopener noreferrer';
+    openLink.className = 'mini-btn';
+    openLink.style.textDecoration = 'none';
+    openLink.textContent = 'Open Link ↗';
+    actions.appendChild(openLink);
+  }
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'mini-btn';
+  copyBtn.textContent = 'Copy';
+  copyBtn.addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      copyBtn.textContent = 'Copied ✓';
+      setTimeout(() => (copyBtn.textContent = 'Copy'), 1400);
+    } catch {}
+  });
+  actions.appendChild(copyBtn);
+  if (card._shred) actions.appendChild(makeBurnNowBtn(card));
+  card.appendChild(actions);
+}
+
+function makeBurnNowBtn(card) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'mini-btn';
+  b.textContent = '🔥 Burn Now';
+  b.addEventListener('click', () => card._shred && card._shred());
+  return b;
+}
+
+function appendBurnButton(card) {
+  if (!card._shred) return;
+  const actions = document.createElement('div');
+  actions.className = 'rx-card-actions';
+  actions.appendChild(makeBurnNowBtn(card));
+  card.appendChild(actions);
 }
 
 function addDecodedCard(pkt) {
@@ -860,7 +1204,7 @@ function addDecodedCard(pkt) {
 }
 
 // ============================================================================
-// 60 FPS WATERFALL SPECTROGRAM + 34-CHANNEL TONE-LOCK MATRIX VISUALIZER
+// 60 FPS WATERFALL SPECTROGRAM + TONE-LOCK MATRIX VISUALIZER
 // ============================================================================
 
 const wfCanvas = els.waterfallCanvas;
@@ -868,7 +1212,6 @@ const wfCtx = wfCanvas.getContext('2d', { alpha: false });
 const mxCanvas = els.matrixCanvas;
 const mxCtx = mxCanvas.getContext('2d', { alpha: false });
 
-// Ping-pong offscreen canvases (avoids self-drawImage bugs on macOS Chrome Metal)
 const wfOff = document.createElement('canvas');
 const wfOffCtx = wfOff.getContext('2d', { alpha: false });
 const wfScratch = document.createElement('canvas');
@@ -883,7 +1226,6 @@ function resizeCanvases() {
   const newH = Math.max(120, Math.floor(wfRect.height * dpr));
 
   if (wfCanvas.width !== newW || wfCanvas.height !== newH) {
-    // Preserve existing waterfall trace across resizes
     if (wfOff.width > 0 && wfOff.height > 0) {
       wfScratch.width = wfOff.width;
       wfScratch.height = wfOff.height;
@@ -911,17 +1253,24 @@ function resizeCanvases() {
   }
 }
 
-function heatColor(v, isStealth) {
-  // Thermal obsidian -> deep blue -> cyan/violet -> amber/white hot
+function heatColor(v, profileId) {
   const x = Math.max(0, Math.min(1, v));
   if (x < 0.08) return [4, 7, 12];
-  if (isStealth) {
+  if (profileId === 'STEALTH') {
     if (x < 0.5) {
       const t = (x - 0.08) / 0.42;
       return [Math.round(35 + t * 120), Math.round(14 + t * 45), Math.round(70 + t * 170)];
     }
     const t = (x - 0.5) / 0.5;
     return [Math.round(155 + t * 100), Math.round(59 + t * 185), Math.round(240 + t * 15)];
+  }
+  if (profileId === 'HARMONY') {
+    if (x < 0.5) {
+      const t = (x - 0.08) / 0.42;
+      return [Math.round(28 + t * 185), Math.round(20 + t * 110), Math.round(8 + t * 12)];
+    }
+    const t = (x - 0.5) / 0.5;
+    return [Math.round(213 + t * 42), Math.round(130 + t * 115), Math.round(20 + t * 190)];
   }
   if (x < 0.45) {
     const t = (x - 0.08) / 0.37;
@@ -939,9 +1288,6 @@ function renderVisualizers() {
   const w = wfCanvas.width;
   const h = wfCanvas.height;
   const p = PROFILES[state.profileId];
-  const isStealth = state.profileId === 'STEALTH';
-
-  // Only advance the waterfall while actively listening or transmitting, so finished packets stay frozen on screen like a scope capture!
   const shouldScrollWaterfall = state.micArmed || state.transmitting;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const step = Math.max(2, Math.round(3 * dpr));
@@ -968,7 +1314,6 @@ function renderVisualizers() {
     wfScratchCtx.drawImage(wfOff, 0, 0);
     wfOffCtx.drawImage(wfScratch, step, 0, w - step, h, 0, 0, w - step, h);
 
-    // Estimate broadband burst noise energy from liveOscBuffer during Virtual Air claps
     let oscRms = 0;
     if (!hasLiveAudio && state.transmitting) {
       let sumSq = 0;
@@ -994,17 +1339,16 @@ function renderVisualizers() {
           amp = Math.pow(fftBins[bin] / 255, 1.35);
         }
       } else {
-        // Paint exact active MFSK & Barker-7 frequencies into the spectrogram
-        const bw = p.df * 0.72;
+        const bw = p.df * 0.85;
         const dS0 = Math.abs(freq - p.sync0);
         if (dS0 < bw) amp = Math.max(amp, state.syncEnergy[0] * (1 - dS0 / bw));
         const dS1 = Math.abs(freq - p.sync1);
         if (dS1 < bw) amp = Math.max(amp, state.syncEnergy[1] * (1 - dS1 / bw));
 
-        const lowIdx = Math.round((freq - p.lowBase) / p.df);
-        if (lowIdx >= 0 && lowIdx < 16) {
-          const d = Math.abs(freq - (p.lowBase + lowIdx * p.df));
-          if (d < bw) amp = Math.max(amp, state.toneEnergyLow[lowIdx] * (1 - d / bw));
+        for (let i = 0; i < 16; i++) {
+          const lf = p.customLowFreqs ? p.customLowFreqs[i] : p.lowBase + i * p.df;
+          const d = Math.abs(freq - lf);
+          if (d < bw) amp = Math.max(amp, state.toneEnergyLow[i] * (1 - d / bw));
         }
         if (p.dualTone) {
           const hiIdx = Math.round((freq - p.highBase) / p.df);
@@ -1013,7 +1357,6 @@ function renderVisualizers() {
             if (d < bw) amp = Math.max(amp, state.toneEnergyHigh[hiIdx] * (1 - d / bw));
           }
         }
-        // Show broadband clap spikes visually across the entire band!
         if (oscRms > 0.42) {
           amp = Math.max(amp, Math.min(0.95, (oscRms - 0.32) * 1.15 * (0.6 + 0.4 * Math.sin(y * 0.7))));
         } else if (oscRms > 0.02) {
@@ -1022,7 +1365,7 @@ function renderVisualizers() {
       }
 
       const nearSync = Math.abs(freq - p.sync0) < p.df * 0.2 || Math.abs(freq - p.sync1) < p.df * 0.2;
-      const [r, g, b] = heatColor(amp, isStealth);
+      const [r, g, b] = heatColor(amp, state.profileId);
       for (let sx = 0; sx < step; sx++) {
         const idx = (y * step + sx) * 4;
         data[idx] = nearSync ? Math.max(r, 22) : r;
@@ -1035,7 +1378,6 @@ function renderVisualizers() {
   }
   wfCtx.drawImage(wfOff, 0, 0);
 
-  // Subtle band frequency axis labels on left edge
   wfCtx.save();
   wfCtx.fillStyle = 'rgba(138, 153, 179, 0.72)';
   wfCtx.font = `${Math.max(10, Math.round(h * 0.075))}px ui-monospace, monospace`;
@@ -1043,10 +1385,13 @@ function renderVisualizers() {
   wfCtx.fillText(`${(((minF + maxF) / 2) / 1000).toFixed(2)} kHz`, 10, h / 2 + 4);
   wfCtx.fillText(`${(minF / 1000).toFixed(2)} kHz`, 10, h - 8);
 
-  // Overlay subtle translucent oscilloscope ribbon at bottom of waterfall
   const waveSrc = hasLiveAudio && timeDomain ? timeDomain : state.liveOscBuffer;
   wfCtx.beginPath();
-  wfCtx.strokeStyle = isStealth ? 'rgba(176, 116, 255, 0.55)' : 'rgba(0, 245, 196, 0.52)';
+  wfCtx.strokeStyle = state.profileId === 'STEALTH'
+    ? 'rgba(176, 116, 255, 0.55)'
+    : state.profileId === 'HARMONY'
+      ? 'rgba(245, 158, 11, 0.58)'
+      : 'rgba(0, 245, 196, 0.52)';
   wfCtx.lineWidth = 1.4;
   const oscMid = h * 0.78;
   const oscAmp = h * 0.16;
@@ -1060,7 +1405,6 @@ function renderVisualizers() {
   wfCtx.stroke();
   wfCtx.restore();
 
-  // Render 34-channel Tone-Lock Matrix (S0, L0..LF, H0..HF, S1)
   const mw = mxCanvas.width;
   const mh = mxCanvas.height;
   mxCtx.fillStyle = '#06090e';
@@ -1097,21 +1441,22 @@ function renderVisualizers() {
     const bh = Math.max(3, Math.round(level * maxBarH));
     const y = mh - 12 - bh;
 
-    // Background channel slot
     mxCtx.fillStyle = '#0e1420';
     mxCtx.fillRect(x, 6, barW, maxBarH);
 
-    // Active bar
     if (isSync) {
       mxCtx.fillStyle = level > 0.2 ? '#ffb020' : '#3a2e14';
     } else if (isActive) {
-      mxCtx.fillStyle = isStealth ? '#d5a8ff' : '#00f5c4';
+      mxCtx.fillStyle = state.profileId === 'STEALTH' ? '#d5a8ff' : state.profileId === 'HARMONY' ? '#fbbf24' : '#00f5c4';
     } else {
-      mxCtx.fillStyle = isStealth ? 'rgba(176, 116, 255, 0.35)' : 'rgba(0, 245, 196, 0.32)';
+      mxCtx.fillStyle = state.profileId === 'STEALTH'
+        ? 'rgba(176, 116, 255, 0.35)'
+        : state.profileId === 'HARMONY'
+          ? 'rgba(245, 158, 11, 0.35)'
+          : 'rgba(0, 245, 196, 0.32)';
     }
     mxCtx.fillRect(x, y, barW, bh);
 
-    // Subtle label under sync & bank markers
     if (c === 0 || c === channels - 1 || c === 1 || (p.dualTone && c === 17)) {
       mxCtx.fillStyle = isSync ? '#ffb020' : '#58667d';
       mxCtx.font = `${Math.max(8, Math.round(mh * 0.14))}px ui-monospace, monospace`;
@@ -1120,7 +1465,6 @@ function renderVisualizers() {
     }
   }
 
-  // Smoothly decay visual energy when idle
   for (let i = 0; i < 16; i++) {
     state.toneEnergyLow[i] *= 0.9;
     state.toneEnergyHigh[i] *= 0.9;
@@ -1132,10 +1476,10 @@ function renderVisualizers() {
 }
 
 // ============================================================================
-// EVENT WIRING
+// EVENT WIRING & OFFLINE PWA SERVICE WORKER
 // ============================================================================
 
-function selectProfile(id) {
+function selectProfile(id, { keepDemod = false } = {}) {
   if (!PROFILES[id]) return;
   state.profileId = id;
   document.body.dataset.profile = id;
@@ -1143,18 +1487,18 @@ function selectProfile(id) {
   for (const btn of els.profileBtns) {
     btn.setAttribute('aria-pressed', String(btn.dataset.profile === id));
   }
-  if (state.demod) {
+  if (!keepDemod && state.demod && !state.autoBand && typeof state.demod.setProfile === 'function') {
     state.demod.setProfile(id);
   }
-  if (state.micArmed) {
-    setHudState('LISTENING', `LISTENING · ${id}`);
+  if (state.micArmed && !keepDemod) {
+    setHudState('LISTENING', listenBannerText());
   }
   updatePacketStats();
 }
 
 function attachFile(filename, mime, data) {
-  if (data.length > 2800) {
-    els.packetStats.textContent = `File too large (${data.length} B). Keep acoustic payloads <= 2.8 KB.`;
+  if (data.length > 8192) {
+    els.packetStats.textContent = `File too large (${data.length} B). Keep acoustic payloads <= 8 KB.`;
     return;
   }
   state.attachedFile = { filename, mime: mime || 'application/octet-stream', data };
@@ -1168,8 +1512,17 @@ function attachFile(filename, mime, data) {
 function clearAttachedFile() {
   state.attachedFile = null;
   els.attachedFilePill.hidden = true;
-  els.payloadInput.placeholder = 'Type a secret, URL, code snippet, or drop a small file (<= 2.5 KB)...';
+  els.payloadInput.placeholder = 'Paste .env secrets, Wi-Fi credentials, SSH keys, URLs, or drop a file (<= 8 KB)...';
   updatePacketStats();
+}
+
+function syncCryptoBarUi() {
+  const txHas = els.txPassphrase.value.length > 0;
+  els.txCryptoBar.classList.toggle('armed', txHas);
+  els.txCryptoPill.textContent = txHas ? '🔒 AES-256-GCM' : '🔓 PLAINTEXT';
+  const rxHas = els.rxPassphrase.value.length > 0;
+  els.rxCryptoBar.classList.toggle('armed', rxHas);
+  els.rxCryptoPill.textContent = rxHas ? '🔑 KEY ARMED' : '🔑 AUTO-DECRYPT';
 }
 
 els.profileBtns.forEach((btn) => {
@@ -1195,25 +1548,54 @@ els.payloadInput.addEventListener('input', () => {
   schedulePacketStatsUpdate();
 });
 
-// AES-256-GCM passphrase lock bars
-function syncCryptoBarUi() {
-  const txHas = els.txPassphrase.value.length > 0;
-  els.txCryptoBar.classList.toggle('armed', txHas);
-  els.txCryptoPill.textContent = txHas ? '🔒 AES-256-GCM' : '🔓 PLAINTEXT';
-  const rxHas = els.rxPassphrase.value.length > 0;
-  els.rxCryptoBar.classList.toggle('armed', rxHas);
-  els.rxCryptoPill.textContent = rxHas ? '🔑 KEY ARMED' : '🔑 AUTO-DECRYPT';
-}
-
 els.txPassphrase.addEventListener('input', () => {
   syncCryptoBarUi();
   schedulePacketStatsUpdate();
 });
 els.rxPassphrase.addEventListener('input', syncCryptoBarUi);
+
+els.genRoomCodeBtn.addEventListener('click', () => {
+  const code = generateRoomCode();
+  els.txPassphrase.value = code;
+  els.txPassphrase.type = 'text';
+  els.toggleTxPassBtn.textContent = 'Hide';
+  syncCryptoBarUi();
+  schedulePacketStatsUpdate();
+});
+
 els.toggleTxPassBtn.addEventListener('click', () => {
   const showing = els.txPassphrase.type === 'text';
   els.txPassphrase.type = showing ? 'password' : 'text';
   els.toggleTxPassBtn.textContent = showing ? 'Show' : 'Hide';
+});
+
+els.pairPhoneBtn.addEventListener('click', () => {
+  const targetUrl = location.protocol.startsWith('http')
+    ? location.href
+    : 'https://michaelversluis.github.io/sonicdrop/';
+  els.pairQrWrap.innerHTML = renderQrSvg(targetUrl, { fg: '#07090d', bg: '#ffffff', quietZone: 2 });
+  els.pairUrlNote.textContent = targetUrl;
+  els.pairDialog.showModal();
+});
+
+els.autoBandBtn.addEventListener('click', () => {
+  state.autoBand = !state.autoBand;
+  els.autoBandBtn.setAttribute('aria-pressed', String(state.autoBand));
+  if (state.micArmed && state.audioCtx) {
+    state.demod = createDemodulator(state.audioCtx.sampleRate);
+    setHudState('LISTENING', listenBannerText());
+  }
+});
+
+els.autoBurnBtn.addEventListener('click', () => {
+  state.autoBurn = !state.autoBurn;
+  els.autoBurnBtn.setAttribute('aria-pressed', String(state.autoBurn));
+});
+
+els.loopToggleBtn.addEventListener('click', () => {
+  state.loopMode = !state.loopMode;
+  els.loopToggleBtn.setAttribute('aria-pressed', String(state.loopMode));
+  if (!state.loopMode && state.loopTimer) stopTransmission();
 });
 
 els.attachFileBtn.addEventListener('click', () => els.fileInput.click());
@@ -1226,7 +1608,6 @@ els.fileInput.addEventListener('change', async () => {
 });
 els.clearFileBtn.addEventListener('click', clearAttachedFile);
 
-// Drag & Drop support on TX deck
 els.dropzone.addEventListener('dragover', (e) => {
   e.preventDefault();
   els.dropzone.classList.add('drag-over');
@@ -1243,6 +1624,7 @@ els.dropzone.addEventListener('drop', async (e) => {
 
 els.txBtn.addEventListener('click', transmitOverSpeaker);
 els.virtualAirBtn.addEventListener('click', runVirtualAirTest);
+els.pingBtn.addEventListener('click', sendRangePing);
 els.exportWavBtn.addEventListener('click', exportWavFile);
 els.micBtn.addEventListener('click', toggleMicrophone);
 els.decodeWavBtn.addEventListener('click', () => els.wavFileInput.click());
@@ -1252,15 +1634,18 @@ els.wavFileInput.addEventListener('change', () => {
   els.wavFileInput.value = '';
 });
 
-// Simulator slider labels
 els.simNoise.addEventListener('input', () => (els.simNoiseVal.textContent = `${els.simNoise.value}%`));
 els.simEcho.addEventListener('input', () => (els.simEchoVal.textContent = `${els.simEcho.value}%`));
 els.simClaps.addEventListener('input', () => (els.simClapsVal.textContent = `${els.simClaps.value}`));
 els.simDrift.addEventListener('change', () => (els.simDriftVal.textContent = els.simDrift.checked ? '48k -> 44.1k' : 'Locked 48k'));
 
-// Init
+// Register Offline PWA Service Worker cleanly (only on https:// or localhost)
+if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+}
+
 window.addEventListener('resize', resizeCanvases);
 resizeCanvases();
-els.payloadInput.value = DEMO_PRESETS.manifesto.value;
+els.payloadInput.value = DEMO_PRESETS.env.value;
 selectProfile('SONIC');
 requestAnimationFrame(renderVisualizers);

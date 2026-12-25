@@ -1,4 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   PROFILES,
   PAYLOAD_TYPES,
@@ -12,9 +17,14 @@ import {
   unlockEncryptedPacket,
   modulateFrame,
   SonicDemodulator,
+  MultiBandDemodulator,
   encodeWav,
   simulateAcousticChannel,
+  generateRoomCode,
 } from '../src/modem.js';
+import { generateQrMatrix, renderQrSvg } from '../src/qr.js';
+
+const __dir = path.dirname(fileURLToPath(import.meta.url));
 
 const te = new TextEncoder();
 
@@ -118,6 +128,14 @@ async function main() {
     text: 'Emergency offline mesh beacon: 52.3676 N, 4.9041 E',
     profileId: 'CHORD',
   });
+  await runModemRoundtrip({
+    label: 'Musical Pentatonic HARMONY + Room Echo/Noise',
+    text: 'Harmony chime test — pleasant pentatonic acoustic transfer!',
+    profileId: 'HARMONY',
+    txRate: 48000,
+    rxRate: 44100,
+    channelOpts: { noiseLevel: 0.04, echoDelayMs: 11, echoGain: 0.18, leadJitterMs: 44 },
+  });
 
   // 3. Cross-sample-rate transfer: 48 kHz MacBook -> 44.1 kHz iPhone + room reverb + noise
   await runModemRoundtrip({
@@ -218,7 +236,60 @@ async function main() {
     `SNR ${lockedPkt.avgSnrDb.toFixed(1)}dB | RS repaired: ${lockedPkt.repairedBytes}B | GCM AUTH OK`
   );
 
-  // 8. WAV export validity check
+  // 8. Auto-Band MultiBandDemodulator (switches seamlessly between HARMONY -> STEALTH -> SONIC!)
+  const autoDetected = [];
+  const autoReceived = [];
+  const multiDemod = new MultiBandDemodulator(48000, {
+    onAutoProfile: (id) => autoDetected.push(id),
+    onPacket: (p) => autoReceived.push(p),
+  });
+  for (const [prof, msg] of [
+    ['HARMONY', 'AUTO_BAND_HARMONY_OK'],
+    ['STEALTH', 'AUTO_BAND_STEALTH_OK'],
+    ['SONIC', 'AUTO_BAND_SONIC_OK'],
+  ]) {
+    const fr = await buildFrame({ payloadBytes: te.encode(msg), compress: false });
+    const m = modulateFrame(fr.wire, prof, 48000, 0.05, 0.12);
+    for (let i = 0; i < m.pcm.length; i += 1024) {
+      multiDemod.pushSamples(m.pcm.subarray(i, Math.min(i + 1024, m.pcm.length)));
+    }
+    multiDemod.pushSamples(new Float32Array(48000 * 0.2));
+  }
+  await new Promise((r) => setTimeout(r, 40));
+  assert.deepEqual(autoDetected, ['HARMONY', 'STEALTH', 'SONIC']);
+  assert.deepEqual(autoReceived.map((p) => p.text), ['AUTO_BAND_HARMONY_OK', 'AUTO_BAND_STEALTH_OK', 'AUTO_BAND_SONIC_OK']);
+  console.log('PASS  Auto-Band Multi-Profile (HARMONY->STEALTH->SONIC)  | 3/3 auto-locked seamlessly');
+
+  // 9. Range Ping frame check
+  let pingRx = null;
+  const pingDemod = new MultiBandDemodulator(48000, { onPacket: (p) => { pingRx = p; } });
+  const pingFrame = await buildFrame({ type: PAYLOAD_TYPES.PING, payloadBytes: te.encode('PING'), compress: false });
+  const pingMod = modulateFrame(pingFrame.wire, 'SONIC', 48000);
+  pingDemod.pushSamples(pingMod.pcm);
+  pingDemod.pushSamples(new Float32Array(48000 * 0.2));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(pingRx && pingRx.ok && pingRx.type === PAYLOAD_TYPES.PING);
+  console.log(`PASS  Acoustic Range Ping (${pingMod.durationSec.toFixed(2)}s)                        | SNR ${pingRx.avgSnrDb.toFixed(1)} dB`);
+
+  // 10. Zero-dep ISO/IEC 18004 QR generator + Diceware room code check
+  const qrUrl = generateQrMatrix('https://michaelversluis.github.io/sonicdrop/');
+  const qrWifi = renderQrSvg('WIFI:T:WPA;S:StudioAirGap;P:demo-pass;;');
+  assert.ok(qrUrl.size >= 25 && qrUrl.modules[0][0] === 1 && qrUrl.modules[qrUrl.size - 8][8] === 1);
+  assert.ok(qrWifi.startsWith('<svg') && qrWifi.includes('<path d="M'));
+  const roomCode = generateRoomCode();
+  assert.match(roomCode, /^[a-z]+-[a-z]+-\d{2}-[a-z]+$/);
+  console.log(`PASS  Zero-dep QR Matrix (v${qrUrl.version}, ${qrUrl.size}x${qrUrl.size}) & Room Code        | "${roomCode}"`);
+
+  // 11. Terminal CLI end-to-end encrypted send -> decode check
+  const tmpWav = path.join(os.tmpdir(), `sonicdrop-cli-test-${Date.now()}.wav`);
+  const cliPath = path.join(__dir, '..', 'cli', 'sonicdrop.mjs');
+  execFileSync(process.execPath, [cliPath, 'send', 'CLI_ENV_KEY=ok_2026', '--profile', 'harmony', '--encrypt', 'cli-pass-99', '--out', tmpWav], { stdio: 'pipe' });
+  const cliOut = execFileSync(process.execPath, [cliPath, 'decode', tmpWav, '--passphrase', 'cli-pass-99'], { encoding: 'utf8' }).trim();
+  fs.unlinkSync(tmpWav);
+  assert.equal(cliOut, 'CLI_ENV_KEY=ok_2026');
+  console.log('PASS  Terminal CLI E2E (HARMONY + AES-256-GCM WAV)       | bit-exact roundtrip');
+
+  // 12. WAV export validity check
   const sampleFrame = await buildFrame({ payloadBytes: te.encode('WAV_TEST') });
   const sampleMod = modulateFrame(sampleFrame.wire, 'SONIC', 48000);
   const wav = encodeWav(sampleMod.pcm, 48000);

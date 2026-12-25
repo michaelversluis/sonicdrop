@@ -37,6 +37,11 @@ body[data-profile="CHORD"] {
   --accent-rgb: 56, 189, 248;
 }
 
+body[data-profile="HARMONY"] {
+  --accent: #f59e0b;
+  --accent-rgb: 245, 158, 11;
+}
+
 *,
 *::before,
 *::after {
@@ -876,6 +881,246 @@ progress.sonic-progress::-moz-progress-bar {
   font-family: var(--font-mono);
   font-size: 0.71rem;
   color: #ff7b86;
+}
+
+/* Pair Phone Button & Native Dialog */
+.pair-btn {
+  appearance: none;
+  border: 1px solid rgba(var(--accent-rgb), 0.45);
+  background: rgba(var(--accent-rgb), 0.1);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.15s ease;
+}
+
+.pair-btn:hover {
+  background: rgba(var(--accent-rgb), 0.2);
+}
+
+dialog.pair-dialog {
+  background: var(--bg-panel);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 22px;
+  max-width: 390px;
+  width: calc(100vw - 32px);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+}
+
+dialog.pair-dialog::backdrop {
+  background: rgba(4, 6, 10, 0.78);
+  backdrop-filter: blur(6px);
+}
+
+.pair-dialog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.pair-dialog-head h2 {
+  margin: 0;
+  font-size: 0.95rem;
+  font-family: var(--font-mono);
+  letter-spacing: 0.06em;
+}
+
+.pair-qr-wrap {
+  width: 240px;
+  height: 240px;
+  margin: 12px auto;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: #ffffff;
+  padding: 10px;
+}
+
+.pair-qr-wrap svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.pair-url-note {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-dim);
+  text-align: center;
+  word-break: break-all;
+  margin: 8px 0 0;
+}
+
+/* Utility mini toolbar (Ping, Loop, Auto-Burn, Mic Level) */
+.util-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.util-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.toggle-chip {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 5px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.toggle-chip:hover {
+  color: var(--text);
+  border-color: var(--border-strong);
+}
+
+.toggle-chip[aria-pressed="true"] {
+  background: rgba(var(--accent-rgb), 0.14);
+  border-color: rgba(var(--accent-rgb), 0.5);
+  color: var(--accent);
+}
+
+.toggle-chip.burn[aria-pressed="true"] {
+  background: rgba(var(--danger-rgb), 0.14);
+  border-color: rgba(var(--danger-rgb), 0.55);
+  color: #ff7b86;
+}
+
+/* Live Mic Calibration Level Bar */
+.mic-meter {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.mic-meter[hidden] {
+  display: none;
+}
+
+.mic-meter-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: #141c29;
+  overflow: hidden;
+}
+
+.mic-meter-fill {
+  height: 100%;
+  width: var(--mic-pct, 0%);
+  background: var(--mic-color, var(--accent));
+  border-radius: 999px;
+  transition: width 0.06s linear;
+}
+
+.ping-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: rgba(var(--accent-rgb), 0.14);
+  border: 1px solid rgba(var(--accent-rgb), 0.5);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 700;
+}
+
+.ping-banner[hidden] {
+  display: none;
+}
+
+/* Smart .env & Wi-Fi Cards */
+.env-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.env-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgba(30, 39, 54, 0.7);
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+}
+
+.env-key {
+  color: var(--accent);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.env-val {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+
+.wifi-card-body {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(var(--accent-rgb), 0.05);
+  border: 1px solid rgba(var(--accent-rgb), 0.25);
+}
+
+.wifi-qr-mini {
+  width: 96px;
+  height: 96px;
+  flex-shrink: 0;
+  background: #ffffff;
+  padding: 5px;
+  border-radius: 8px;
+}
+
+.wifi-qr-mini svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.burn-badge {
+  background: rgba(var(--danger-rgb), 0.16);
+  color: #ff7b86;
+  border: 1px solid rgba(var(--danger-rgb), 0.45);
 }
 
 .rx-payload {

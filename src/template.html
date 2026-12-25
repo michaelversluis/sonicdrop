@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SONICDROP — AirDrop Over Sound Waves</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2307090d'/%3E%3Cpath d='M5 16h2M9 11v10M13 6v20M17 10v12M21 12v8M25 16h2' stroke='%2300f5c4' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
+  <style>/* __INLINE_CSS__ */</style>
+</head>
+<body data-profile="SONIC">
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+            <path d="M2 12h2M6 8v8M10 4v16M14 7v10M18 9v6M22 12h-2"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">
+            SONICDROP
+            <span class="airgap-pill">AIR-GAP · AES-256-GCM</span>
+          </h1>
+          <p class="brand-sub">Encrypted AirDrop over sound waves · Reed-Solomon GF(256) · Single-file acoustic modem</p>
+        </div>
+      </div>
+
+      <div class="profile-switch" role="group" aria-label="Acoustic modulation profile">
+        <button type="button" class="profile-btn" data-profile="SONIC" aria-pressed="true">
+          <span>SONIC</span>
+          <small>2.0–4.0 kHz</small>
+        </button>
+        <button type="button" class="profile-btn" data-profile="STEALTH" aria-pressed="false">
+          <span>STEALTH</span>
+          <small>16.0–18.5 kHz</small>
+        </button>
+        <button type="button" class="profile-btn" data-profile="CHORD" aria-pressed="false">
+          <span>CHORD</span>
+          <small>1.3–2.3 kHz</small>
+        </button>
+      </div>
+
+      <div class="telemetry-strip">
+        <span class="telem-chip">BAND <strong id="bandReadout">2.04 – 4.02 kHz</strong></span>
+        <span class="telem-chip">SR <strong id="sampleRateReadout">48.0 kHz</strong></span>
+        <span class="telem-chip zero-net">NET <strong>0 B</strong></span>
+      </div>
+    </header>
+
+    <section class="visualizer-bay" aria-label="Live acoustic spectrum and tone-lock matrix">
+      <div class="viz-hud">
+        <div id="stateBadge" class="state-badge" data-state="IDLE">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="stateText">IDLE · READY TO TRANSMIT OR LISTEN</span>
+        </div>
+        <div class="viz-metrics">
+          <span>SYNC <strong>BARKER-7</strong></span>
+          <span>ECC <strong>RS(32,24)</strong></span>
+          <span>SNR <strong id="snrReadout">-- dB</strong></span>
+          <span id="eccMetricWrap">REPAIRED <strong id="eccReadout">0 B</strong></span>
+        </div>
+      </div>
+      <div class="viz-canvas-wrap">
+        <canvas id="waterfallCanvas" aria-label="Real-time frequency waterfall spectrogram and waveform"></canvas>
+        <canvas id="matrixCanvas" aria-label="34-channel orthogonal MFSK tone-lock matrix"></canvas>
+      </div>
+    </section>
+
+    <main class="deck-grid">
+      <!-- TRANSMIT DECK -->
+      <section class="deck" aria-labelledby="tx-heading">
+        <div class="deck-head">
+          <h2 id="tx-heading">01 // TRANSMIT (TX)</h2>
+          <span class="deck-tag">SPEAKER / WAV</span>
+        </div>
+
+        <div class="presets-row">
+          <span class="presets-label">PRESETS:</span>
+          <button type="button" class="chip-btn" data-preset="manifesto">Manifesto</button>
+          <button type="button" class="chip-btn" data-preset="secret">SSH Key</button>
+          <button type="button" class="chip-btn" data-preset="wifi">Wi-Fi QR</button>
+          <button type="button" class="chip-btn" data-preset="svg">SVG File</button>
+        </div>
+
+        <div id="txDropzone" class="dropzone">
+          <div id="attachedFilePill" class="attached-file-pill" hidden>
+            <span id="attachedFileName">file.svg</span>
+            <button type="button" id="clearFileBtn" aria-label="Remove attached file">✕</button>
+          </div>
+          <label for="payloadInput" class="sr-only">Message payload to transmit over sound</label>
+          <textarea
+            id="payloadInput"
+            class="payload-input"
+            placeholder="Type a secret, URL, code snippet, or drop a small file (<= 2.5 KB)..."
+          ></textarea>
+          <div class="dropzone-footer">
+            <span id="packetStats">Calculating frame...</span>
+            <div>
+              <input id="fileInput" type="file" hidden>
+              <button type="button" id="attachFileBtn" class="file-attach-btn">+ Attach File (&le; 2.5 KB)</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="txCryptoBar" class="crypto-bar">
+          <span id="txCryptoPill" class="crypto-pill">🔓 PLAINTEXT</span>
+          <label for="txPassphrase" class="sr-only">Optional AES-256-GCM encryption passphrase</label>
+          <input
+            id="txPassphrase"
+            class="crypto-input"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Optional passphrase -> locks burst with AES-256-GCM + PBKDF2"
+          >
+          <button type="button" id="toggleTxPassBtn" class="mini-btn" aria-label="Toggle passphrase visibility">Show</button>
+        </div>
+
+        <div class="action-row">
+          <button type="button" id="txBtn" class="btn btn-primary">▶ TRANSMIT OVER SPEAKER</button>
+          <button type="button" id="virtualAirBtn" class="btn btn-virtual">⚡ VIRTUAL AIR TEST</button>
+        </div>
+
+        <div class="action-row-sub">
+          <button type="button" id="exportWavBtn" class="btn btn-secondary">↓ EXPORT LOSSLESS .WAV</button>
+          <div class="progress-group">
+            <div class="progress-meta">
+              <span id="txProgressLabel">Standby</span>
+              <span id="txProgressPct">0%</span>
+            </div>
+            <progress id="txProgress" class="sonic-progress" value="0" max="1" aria-label="Transmission progress"></progress>
+          </div>
+        </div>
+
+        <details class="channel-sim" open>
+          <summary>Virtual Air Channel Simulator (Stress-Test Reed-Solomon Mid-Air Repair)</summary>
+          <div class="sim-grid">
+            <div class="slider-field">
+              <label for="simNoise"><span>Room Noise</span><strong id="simNoiseVal">4%</strong></label>
+              <input id="simNoise" type="range" min="0" max="14" value="4">
+            </div>
+            <div class="slider-field">
+              <label for="simEcho"><span>Wall Echo</span><strong id="simEchoVal">18%</strong></label>
+              <input id="simEcho" type="range" min="0" max="35" value="18">
+            </div>
+            <div class="slider-field">
+              <label for="simClaps"><span>Clap Bursts (Wipe Symbols!)</span><strong id="simClapsVal">2</strong></label>
+              <input id="simClaps" type="range" min="0" max="3" value="2">
+            </div>
+            <div class="slider-field">
+              <label for="simDrift"><span>Cross-Device Clock</span><strong id="simDriftVal">48k -&gt; 44.1k</strong></label>
+              <input id="simDrift" type="checkbox" checked>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- RECEIVE DECK -->
+      <section class="deck" aria-labelledby="rx-heading">
+        <div class="deck-head">
+          <h2 id="rx-heading">02 // RECEIVE (RX)</h2>
+          <span class="deck-tag">MIC / WAV DECODE</span>
+        </div>
+
+        <div class="action-row">
+          <button type="button" id="micBtn" class="btn btn-mic" aria-pressed="false">🎙 ARM LIVE MICROPHONE</button>
+          <button type="button" id="decodeWavBtn" class="btn btn-secondary">📂 DECODE .WAV FILE</button>
+          <input id="wavFileInput" type="file" accept="audio/*" hidden>
+        </div>
+
+        <div id="rxCryptoBar" class="crypto-bar">
+          <span id="rxCryptoPill" class="crypto-pill">🔑 AUTO-DECRYPT</span>
+          <label for="rxPassphrase" class="sr-only">Optional passphrase for automatic decryption</label>
+          <input
+            id="rxPassphrase"
+            class="crypto-input"
+            type="password"
+            autocomplete="new-password"
+            placeholder="Optional shared passphrase (or unlock vault cards after arrival)"
+          >
+        </div>
+
+        <div class="progress-group">
+          <div class="progress-meta">
+            <span id="rxProgressLabel">Disarmed · Arm mic or run Virtual Air Test</span>
+            <span id="rxProgressPct">0%</span>
+          </div>
+          <progress id="rxProgress" class="sonic-progress" value="0" max="1" aria-label="Reception progress"></progress>
+        </div>
+
+        <div id="liveStreamBox" class="live-stream-box" hidden aria-live="polite"></div>
+
+        <div id="inboxList" class="inbox-list" aria-label="Decoded payloads">
+          <div id="inboxEmpty" class="inbox-empty">
+            <strong>No acoustic packets received yet</strong>
+            Open this same single HTML file on a second device in Airplane Mode, arm the microphone, and hit Transmit — or click <em>Virtual Air Test</em> to watch Reed-Solomon repair 2 loud claps live.
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="app-footer">
+      <span>SONICDROP v1.1 · Sub-octave MFSK · Barker-7 sync · GF(256) Reed-Solomon · AES-256-GCM WebCrypto</span>
+      <span>100% client-side · Zero dependencies · Safe for <code>file://</code> offline air-gap</span>
+    </footer>
+  </div>
+
+  <div id="liveStatusSr" class="sr-only" role="status" aria-live="polite"></div>
+
+  <script>
+/* __INLINE_JS__ */
+  </script>
+</body>
+</html>

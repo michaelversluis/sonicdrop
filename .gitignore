@@ -1,0 +1,4 @@
+.DS_Store
+LAUNCH_KIT.md
+*.log
+node_modules/
